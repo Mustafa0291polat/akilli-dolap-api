@@ -1,6 +1,7 @@
 import gc
 import io
 import os
+import random
 import uuid
 import json
 import traceback
@@ -22,6 +23,77 @@ load_dotenv()
 
 MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
 DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "u2netp.onnx")
+
+SEHIR_KOORDINATLARI = {
+    "gaziantep": (37.0662, 37.3833),
+    "elazığ": (38.6748, 39.2225),
+    "elazig": (38.6748, 39.2225),
+    "istanbul": (41.0082, 28.9784),
+    "ankara": (39.9334, 32.8597),
+    "izmir": (38.4237, 27.1428),
+}
+
+
+def hava_durumu_kodu_coz(kod: int) -> tuple[str, str]:
+    if kod == 0:
+        return ("Açık", "☀️")
+    if kod in (1, 2):
+        return ("Az Bulutlu", "🌤️")
+    if kod == 3:
+        return ("Çok Bulutlu", "☁️")
+    if kod in (45, 48):
+        return ("Sisli", "🌫️")
+    if kod in (51, 53, 55, 56, 57):
+        return ("Çiseleyen Yağmur", "🌦️")
+    if kod in (61, 63, 65, 66, 67, 80, 81, 82):
+        return ("Yağmurlu", "🌧️")
+    if kod in (71, 73, 75, 77, 85, 86):
+        return ("Karlı", "❄️")
+    if kod in (95, 96, 99):
+        return ("Fırtınalı", "⛈️")
+    return ("Parçalı Bulutlu", "⛅")
+
+
+def guncel_hava_getir(sehir: str) -> dict:
+    anahtar = sehir.strip().lower()
+    koordinat = SEHIR_KOORDINATLARI.get(anahtar)
+
+    if not koordinat:
+        geo = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": sehir, "count": 1, "language": "tr"},
+            timeout=10,
+        ).json()
+        sonuclar = geo.get("results") or []
+        if not sonuclar:
+            raise ValueError(f"'{sehir}' şehri bulunamadı.")
+        koordinat = (sonuclar[0]["latitude"], sonuclar[0]["longitude"])
+
+    lat, lon = koordinat
+    yanit = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,apparent_temperature,weather_code",
+            "timezone": "Europe/Istanbul",
+        },
+        timeout=10,
+    ).json()
+
+    current = yanit.get("current")
+    if not current:
+        raise ValueError("Hava durumu servisi yanıt vermedi.")
+
+    sicaklik = round(current["temperature_2m"])
+    hissedilen = round(current["apparent_temperature"])
+    aciklama, ikon = hava_durumu_kodu_coz(int(current.get("weather_code", 2)))
+    return {
+        "sicaklik": sicaklik,
+        "hissedilen": hissedilen,
+        "aciklama": aciklama,
+        "ikon": ikon,
+    }
 
 
 @lru_cache(maxsize=1)
@@ -110,7 +182,7 @@ app.add_middleware(
 def health_check():
     missing = [
         var
-        for var in ("SUPABASE_URL", "SUPABASE_KEY", "GEMINI_API_KEY", "WEATHER_API_KEY")
+        for var in ("SUPABASE_URL", "SUPABASE_KEY", "GEMINI_API_KEY")
         if not os.getenv(var)
     ]
     return {
@@ -184,25 +256,19 @@ def gunluk_kombin(sehir: str = "Gaziantep"):
     try:
         supabase = get_supabase()
 
-        weather_key = os.getenv("WEATHER_API_KEY")
-        if not weather_key:
-            return {"hata": "WEATHER_API_KEY ortam değişkeni eksik."}
+        try:
+            hava = guncel_hava_getir(sehir)
+        except Exception as e:
+            return {"hata": f"Hava durumu çekilemedi: {e}"}
 
-        weather_url = (
-            f"https://api.openweathermap.org/data/2.5/weather"
-            f"?q={sehir}&appid={weather_key}&units=metric&lang=tr"
-        )
-        hava_yaniti = requests.get(weather_url, timeout=10).json()
+        sicaklik = hava["sicaklik"]
+        hissedilen = hava["hissedilen"]
+        aciklama = hava["aciklama"]
+        ikon = hava["ikon"]
 
-        if "main" not in hava_yaniti:
-            hata_mesaji = hava_yaniti.get("message", "Bilinmeyen API hatası.")
-            return {"hata": f"Hava durumu çekilemedi: {hata_mesaji}"}
-
-        sicaklik = round(hava_yaniti["main"]["temp"])
-
-        if sicaklik < 15:
+        if sicaklik < 14:
             hedef_mevsim = "kışlık"
-        elif sicaklik > 25:
+        elif sicaklik > 24:
             hedef_mevsim = "yazlık"
         else:
             hedef_mevsim = "baharlık"
@@ -225,23 +291,29 @@ def gunluk_kombin(sehir: str = "Gaziantep"):
         if not ust_parcalar or not alt_parcalar:
             return {
                 "sehir": sehir,
-                "hava_durumu": f"{sicaklik} derece",
+                "hava_durumu": f"{sicaklik}°C",
+                "hissedilen": f"{hissedilen}°C",
+                "durum_aciklama": aciklama,
+                "hava_ikonu": ikon,
                 "tavsiye_edilen_mevsim": hedef_mevsim,
-                "mesaj": f"Şu an {sehir}'de hava {sicaklik} derece ({hedef_mevsim}). Ancak dolabında bu mevsime uygun alt-üst takım bulunmuyor.",
+                "mesaj": f"Şu an {sehir}'de hava {sicaklik}°C (hissedilen {hissedilen}°C, {aciklama.lower()}). Dolabında {hedef_mevsim} bir alt-üst takım henüz eksik.",
             }
 
-        secilen_ust = ust_parcalar[0]
-        secilen_alt = alt_parcalar[0]
+        secilen_ust = random.choice(ust_parcalar)
+        secilen_alt = random.choice(alt_parcalar)
 
         return {
             "sehir": sehir,
-            "hava_durumu": f"{sicaklik} derece",
+            "hava_durumu": f"{sicaklik}°C",
+            "hissedilen": f"{hissedilen}°C",
+            "durum_aciklama": aciklama,
+            "hava_ikonu": ikon,
             "tavsiye_edilen_mevsim": hedef_mevsim,
             "kombin": {
                 "ust": secilen_ust,
                 "alt": secilen_alt,
             },
-            "mesaj": f"Bugün hava {sicaklik} derece, {hedef_mevsim} giyinmelisin. {secilen_ust['renk']} {secilen_ust['kategori']} ile {secilen_alt['renk']} {secilen_alt['kategori']} uyumlu olacaktır.",
+            "mesaj": f"Bugün {sehir}'de hava {sicaklik}°C (hissedilen {hissedilen}°C, {aciklama.lower()}). {hedef_mevsim.capitalize()} bir gün için {secilen_ust['renk']} {secilen_ust['kategori']} ve {secilen_alt['renk']} {secilen_alt['kategori']} harika duracak ✨",
         }
     except Exception as e:
         traceback.print_exc()
