@@ -1,21 +1,27 @@
+import gc
 import io
 import os
 import uuid
 import json
 import traceback
+import urllib.request
 from functools import lru_cache
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
+import numpy as np
+import onnxruntime as ort
 from PIL import Image, ImageOps
 from supabase import create_client, Client
-from rembg import remove, new_session
 
 from google import genai
 from google.genai import types
 import requests
 
 load_dotenv()
+
+MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "u2netp.onnx")
 
 
 @lru_cache(maxsize=1)
@@ -36,19 +42,56 @@ def get_genai_client() -> genai.Client:
 
 
 @lru_cache(maxsize=1)
-def get_rembg_session():
-    model_name = os.getenv("REMBG_MODEL", "u2netp")
-    return new_session(model_name)
+def get_onnx_session() -> ort.InferenceSession:
+    model_path = os.getenv("U2NETP_MODEL_PATH", DEFAULT_MODEL_PATH)
+    if not os.path.exists(model_path):
+        os.makedirs(os.path.dirname(model_path), exist_ok=True)
+        urllib.request.urlretrieve(MODEL_URL, model_path)
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.enable_mem_pattern = False
+    opts.enable_cpu_mem_arena = False
+    return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
 
 
-def prepare_image_bytes(raw_bytes: bytes, max_side: int = 1024) -> bytes:
-    """EXIF yönünü düzelt ve 512 MB ücretsiz RAM sınırı için yüksek çözünürlüklü görselleri küçült."""
-    with Image.open(io.BytesIO(raw_bytes)) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        img.thumbnail((max_side, max_side))
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=90)
-        return out.getvalue()
+def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> bytes:
+    """Düşük RAM (512 MB ücretsiz sunucu uyumlu) ile arka plan silip şeffaf PNG döndürür."""
+    with Image.open(io.BytesIO(raw_bytes)) as src:
+        img = ImageOps.exif_transpose(src).convert("RGB")
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+    im_320 = img.resize((320, 320), Image.Resampling.LANCZOS)
+    arr = np.asarray(im_320, dtype=np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    arr = ((arr - mean) / std).transpose(2, 0, 1)[None, ...]
+
+    sess = get_onnx_session()
+    inp_name = sess.get_inputs()[0].name
+    pred = sess.run(None, {inp_name: arr})[0][0, 0]
+
+    pred_min = float(pred.min())
+    pred_max = float(pred.max())
+    if pred_max > pred_min:
+        pred = (pred - pred_min) / (pred_max - pred_min)
+    else:
+        pred = np.ones_like(pred)
+
+    mask = Image.fromarray((pred * 255).astype(np.uint8), mode="L").resize(
+        img.size, Image.Resampling.LANCZOS
+    )
+    rgba = img.convert("RGBA")
+    rgba.putalpha(mask)
+
+    out = io.BytesIO()
+    rgba.save(out, format="PNG", optimize=True)
+    result = out.getvalue()
+
+    del arr, pred, mask, rgba, img, im_320
+    gc.collect()
+    return result
 
 
 app = FastAPI(title="Akıllı Dolap API")
@@ -56,7 +99,7 @@ app = FastAPI(title="Akıllı Dolap API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -83,10 +126,10 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
         supabase = get_supabase()
         client = get_genai_client()
 
-        gelen_resim = prepare_image_bytes(await file.read())
+        gelen_resim = await file.read()
 
-        # 1. Arka planı sil (hafif u2netp modeli ile düşük RAM ve hızlı işlem)
-        temiz_resim = remove(gelen_resim, session=get_rembg_session())
+        # 1. Arka planı hafif onnxruntime (u2netp) ile sil
+        temiz_resim = remove_background_lightweight(gelen_resim)
 
         # 2. Yapay zeka analizi (hata olursa Storage'da yetim dosya kalmaması için yüklemeden önce)
         prompt = """

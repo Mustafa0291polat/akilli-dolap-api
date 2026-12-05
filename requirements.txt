@@ -3,7 +3,8 @@ uvicorn[standard]
 python-multipart
 python-dotenv
 supabase
-rembg[cpu]
+onnxruntime
+numpy
+pillow
 google-genai
 requests
-pillow
