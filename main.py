@@ -4,6 +4,7 @@ import io
 import os
 import random
 import tempfile
+import time
 import uuid
 import json
 import traceback
@@ -73,6 +74,15 @@ def kategori_grubu(kategori: str | None) -> str | None:
     if any(x in k for x in UST_KATEGORILER):
         return "ust"
     return None
+
+
+def vton_kategorisi(kategori: str | None) -> str:
+    grup = kategori_grubu(kategori)
+    if grup == "alt":
+        return "Lower-body"
+    if grup == "tek":
+        return "Dress"
+    return "Upper-body"
 
 
 def hava_durumu_kodu_coz(kod: int) -> tuple[str, str]:
@@ -211,12 +221,8 @@ def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> byte
     return result
 
 
-def _prepare_garment_white_jpg(url: str, dest_path: str) -> str:
-    """Şeffaf PNG kıyafeti VTON yapay zekasının en net okuyacağı beyaz zeminli JPG'ye dönüştürür."""
-    resp = requests.get(url, timeout=20)
-    resp.raise_for_status()
-    im = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-    # Kıyafetin çevresini temizce hizalayıp beyaz tuval üzerine ortala
+def _prepare_garment_white_jpg_from_bytes(png_bytes: bytes, dest_path: str) -> str:
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     im.thumbnail((720, 960), Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", (768, 1024), (255, 255, 255))
     ox = (768 - im.width) // 2
@@ -226,24 +232,101 @@ def _prepare_garment_white_jpg(url: str, dest_path: str) -> str:
     return dest_path
 
 
-def _ootd_tryon_step(client: GradioClient, person_path: str, garment_path: str, category: str) -> str:
-    result = client.predict(
-        vton_img=handle_file(person_path),
-        garm_img=handle_file(garment_path),
-        category=category,
-        n_samples=1,
-        n_steps=20,
-        image_scale=2.0,
-        seed=42,
-        api_name="/process_dc",
+def _prepare_garment_white_jpg(url: str, dest_path: str) -> str:
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    return _prepare_garment_white_jpg_from_bytes(resp.content, dest_path)
+
+
+def _run_vton_step(person_path: str, garment_path: str, category: str, garment_desc: str = "fashion garment") -> str:
+    """Önce OOTDiffusion (Upper/Lower/Dress, n_steps=16 ile hızlı ve kota dostu) dener; Upper-body için IDM-VTON / Nymbo yedeğine düşer."""
+    hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
+    son_hata: Exception | None = None
+
+    # 1. Birincil: levihsu/OOTDiffusion (/process_dc)
+    try:
+        client = GradioClient("levihsu/OOTDiffusion", token=hf_token)
+        result = client.predict(
+            vton_img=handle_file(person_path),
+            garm_img=handle_file(garment_path),
+            category=category,
+            n_samples=1,
+            n_steps=16,
+            image_scale=2.0,
+            seed=42,
+            api_name="/process_dc",
+        )
+        if isinstance(result, list) and result:
+            first = result[0]
+            if isinstance(first, dict) and first.get("image"):
+                return first["image"]
+            if isinstance(first, str):
+                return first
+    except Exception as e:
+        son_hata = e
+        traceback.print_exc()
+
+    # 2. Yedekler (Upper-body için IDM-VTON ve Nymbo/Virtual-Try-On)
+    if category == "Upper-body":
+        for space_id in ("yisol/IDM-VTON", "Nymbo/Virtual-Try-On"):
+            try:
+                fallback_client = GradioClient(space_id, token=hf_token)
+                res = fallback_client.predict(
+                    dict={
+                        "background": handle_file(person_path),
+                        "layers": [],
+                        "composite": None,
+                    },
+                    garm_img=handle_file(garment_path),
+                    garment_des=garment_desc,
+                    is_checked=True,
+                    is_checked_crop=False,
+                    denoise_steps=20,
+                    seed=42,
+                    api_name="/tryon",
+                )
+                if isinstance(res, (list, tuple)) and res and isinstance(res[0], str):
+                    return res[0]
+            except Exception as e:
+                son_hata = e
+                traceback.print_exc()
+
+    raise son_hata or RuntimeError("Yapay zeka manken servisi yanıt vermedi.")
+
+
+def _image_file_to_jpeg_bytes(path: str, quality: int = 88) -> bytes:
+    with Image.open(path) as out_img:
+        rgb_img = out_img.convert("RGB")
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+
+def _save_item_mannequin_to_storage(supabase: Client, kiyafet_id: str | int, jpeg_bytes: bytes) -> str:
+    storage_path = f"manken/item_{kiyafet_id}.jpg"
+    supabase.storage.from_("kiyafetler").upload(
+        file=jpeg_bytes,
+        path=storage_path,
+        file_options={"content-type": "image/jpeg", "upsert": "true"},
     )
-    if isinstance(result, list) and result:
-        first = result[0]
-        if isinstance(first, dict) and first.get("image"):
-            return first["image"]
-        if isinstance(first, str):
-            return first
-    raise RuntimeError("Yapay zeka manken servisi boş görsel döndürdü.")
+    public_url = supabase.storage.from_("kiyafetler").get_public_url(storage_path)
+    return f"{public_url}?v={int(time.time())}"
+
+
+def _list_saved_mannequin_map(supabase: Client) -> dict[str, str]:
+    """Supabase Storage kiyafetler/manken/ altındaki tüm kayıtlı manken görsellerini tek çağrıda eşler."""
+    try:
+        files = supabase.storage.from_("kiyafetler").list("manken") or []
+    except Exception:
+        return {}
+
+    sonuc: dict[str, str] = {}
+    for f in files:
+        name = f.get("name") or ""
+        if name.startswith("item_") and name.endswith(".jpg"):
+            item_id = name[len("item_") : -len(".jpg")]
+            sonuc[item_id] = supabase.storage.from_("kiyafetler").get_public_url(f"manken/{name}")
+    return sonuc
 
 
 app = FastAPI(title="Akıllı Dolap API")
@@ -270,11 +353,12 @@ def health_check():
         "service": "akilli-dolap-api",
         "missing_env": missing,
         "female_model_ready": os.path.exists(FEMALE_MODEL_PATH),
+        "hf_token_configured": bool((os.getenv("HF_TOKEN") or "").strip()),
     }
 
 
 @app.post("/kiyafet-yukle")
-async def kiyafet_yukle(file: UploadFile = File(...)):
+async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = True):
     try:
         supabase = get_supabase()
         client = get_genai_client()
@@ -312,7 +396,7 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
         renk = (kiyafet_ozellikleri.get("renk") or "").strip().lower()
         mevsim = (kiyafet_ozellikleri.get("mevsim") or "").strip().lower()
 
-        # 3. Temiz şeffaf kıyafeti Supabase Storage'a yükle
+        # 3. Saf temiz şeffaf kıyafeti Supabase Storage'a yükle (Ne Giysem? kombin giydirmede bunu kullanacağız)
         dosya_adi = f"{uuid.uuid4()}.png"
         supabase.storage.from_("kiyafetler").upload(
             file=temiz_resim,
@@ -328,62 +412,114 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
             "renk": renk,
             "mevsim": mevsim,
         }
+        insert_res = supabase.table("dolap_kayitlari").insert(yeni_kayit).execute()
+        kaydedilen = insert_res.data[0] if insert_res.data else yeni_kayit
+        kayit_id = kaydedilen.get("id")
 
-        supabase.table("dolap_kayitlari").insert(yeni_kayit).execute()
+        # 5. İstenirse canlı kadın mankene giydirip kalıcı katalog görseli olarak kaydet (hata/kota olursa yükleme bozulmaz!)
+        manken_url = None
+        manken_durumu = "atlandi"
+        if otomatik_manken and kayit_id is not None and os.path.exists(FEMALE_MODEL_PATH):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    garm_jpg = _prepare_garment_white_jpg_from_bytes(
+                        temiz_resim, os.path.join(tmpdir, "garment.jpg")
+                    )
+                    dressed_path = _run_vton_step(
+                        FEMALE_MODEL_PATH,
+                        garm_jpg,
+                        vton_kategorisi(kategori),
+                        f"{renk} {kategori}".strip(),
+                    )
+                    manken_jpeg = _image_file_to_jpeg_bytes(dressed_path)
+                    manken_url = _save_item_mannequin_to_storage(supabase, kayit_id, manken_jpeg)
+                    manken_durumu = "hazir"
+                except Exception:
+                    traceback.print_exc()
+                    manken_durumu = "beklemede"
 
+        gc.collect()
         return {
-            "mesaj": "Kıyafet başarıyla dolaba eklendi ve AI ile analiz edildi!",
-            "eklenen_kayit": yeni_kayit,
+            "mesaj": "Kıyafet başarıyla dolaba eklendi!",
+            "eklenen_kayit": {**kaydedilen, "manken_url": manken_url},
+            "manken_durumu": manken_durumu,
         }
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/kiyafet-manken-giydir/{kiyafet_id}")
+def kiyafet_manken_giydir(kiyafet_id: str):
+    """Dolabım'daki tek bir parçayı canlı kadın mankene giydirip kalıcı olarak Supabase'e kaydeder."""
+    if not os.path.exists(FEMALE_MODEL_PATH):
+        raise HTTPException(status_code=500, detail="Sunucuda model_female.jpg bulunamadı.")
+
+    supabase = get_supabase()
+    rows = supabase.table("dolap_kayitlari").select("*").eq("id", kiyafet_id).execute().data
+    if not rows:
+        raise HTTPException(status_code=404, detail="Kıyafet bulunamadı.")
+
+    kayit = rows[0]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            garm_jpg = _prepare_garment_white_jpg(
+                kayit["resim_url"], os.path.join(tmpdir, "garment.jpg")
+            )
+            dressed_path = _run_vton_step(
+                FEMALE_MODEL_PATH,
+                garm_jpg,
+                vton_kategorisi(kayit.get("kategori")),
+                f"{kayit.get('renk', '')} {kayit.get('kategori', '')}".strip(),
+            )
+            manken_jpeg = _image_file_to_jpeg_bytes(dressed_path)
+            manken_url = _save_item_mannequin_to_storage(supabase, kiyafet_id, manken_jpeg)
+            gc.collect()
+            return {"id": kiyafet_id, "manken_url": manken_url}
+        except Exception as e:
+            traceback.print_exc()
+            hata_metni = str(e)
+            if "ZeroGPU" in hata_metni or "quota" in hata_metni.lower() or "429" in hata_metni:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Ücretsiz yapay zeka manken kotası şu an dolu. Render'da HF_TOKEN ekli olduğundan emin ol veya biraz sonra tekrar dene.",
+                )
+            raise HTTPException(status_code=500, detail=f"Manken giydirme hatası: {hata_metni}")
+
+
 @app.post("/manken-giydir")
 def manken_giydir(istek: MankenGiydirIstek):
-    """Seçilen kombini Hugging Face OOTDiffusion ZeroGPU ile gerçek tam boy kadın mankene giydirir."""
+    """Ne Giysem? ekranındaki kombini gerçek tam boy kadın mankene giydirir."""
     if not os.path.exists(FEMALE_MODEL_PATH):
         raise HTTPException(status_code=500, detail="Sunucuda model_female.jpg dosyası bulunamadı.")
 
     if not istek.tek_parca_url and not istek.ust_url and not istek.alt_url:
         raise HTTPException(status_code=400, detail="Giydirmek için en az bir kıyafet linki gerekli.")
 
-    hf_token = os.getenv("HF_TOKEN") or None
-
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
-            gradio_client = GradioClient("levihsu/OOTDiffusion", token=hf_token)
             current_person = FEMALE_MODEL_PATH
 
             if istek.tek_parca_url:
                 dress_jpg = _prepare_garment_white_jpg(
                     istek.tek_parca_url, os.path.join(tmpdir, "dress.jpg")
                 )
-                current_person = _ootd_tryon_step(gradio_client, current_person, dress_jpg, "Dress")
+                current_person = _run_vton_step(current_person, dress_jpg, "Dress", "dress")
             else:
                 if istek.ust_url:
                     ust_jpg = _prepare_garment_white_jpg(
                         istek.ust_url, os.path.join(tmpdir, "upper.jpg")
                     )
-                    current_person = _ootd_tryon_step(
-                        gradio_client, current_person, ust_jpg, "Upper-body"
-                    )
+                    current_person = _run_vton_step(current_person, ust_jpg, "Upper-body", "top")
 
                 if istek.alt_url:
                     alt_jpg = _prepare_garment_white_jpg(
                         istek.alt_url, os.path.join(tmpdir, "lower.jpg")
                     )
-                    current_person = _ootd_tryon_step(
-                        gradio_client, current_person, alt_jpg, "Lower-body"
-                    )
+                    current_person = _run_vton_step(current_person, alt_jpg, "Lower-body", "bottom")
 
-            with Image.open(current_person) as out_img:
-                rgb_img = out_img.convert("RGB")
-                buf = io.BytesIO()
-                rgb_img.save(buf, format="JPEG", quality=88, optimize=True)
-                encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-
+            jpeg_bytes = _image_file_to_jpeg_bytes(current_person)
+            encoded = base64.b64encode(jpeg_bytes).decode("ascii")
             gc.collect()
             return {"gorsel_base64": f"data:image/jpeg;base64,{encoded}"}
         except Exception as e:
@@ -392,7 +528,7 @@ def manken_giydir(istek: MankenGiydirIstek):
             if "ZeroGPU" in hata_metni or "quota" in hata_metni.lower() or "429" in hata_metni:
                 raise HTTPException(
                     status_code=429,
-                    detail="Ücretsiz yapay zeka manken kotası şu an yoğun. Biraz sonra tekrar dene veya Render'a ücretsiz HF_TOKEN ekle.",
+                    detail="Ücretsiz yapay zeka manken kotası şu an dolu. Render'da HF_TOKEN ekli olduğundan emin ol veya biraz sonra tekrar dene.",
                 )
             raise HTTPException(status_code=500, detail=f"Manken giydirme hatası: {hata_metni}")
 
@@ -512,7 +648,10 @@ def gunluk_kombin(sehir: str = "Gaziantep", havaya_gore: bool = True, mevsim: st
 def tum_kiyafetleri_getir():
     try:
         supabase = get_supabase()
-        kiyafetler = supabase.table("dolap_kayitlari").select("*").execute().data
+        kiyafetler = supabase.table("dolap_kayitlari").select("*").execute().data or []
+        manken_map = _list_saved_mannequin_map(supabase)
+        for item in kiyafetler:
+            item["manken_url"] = manken_map.get(str(item.get("id")))
         return {"kiyafetler": kiyafetler}
     except Exception as e:
         traceback.print_exc()
@@ -524,6 +663,10 @@ def kiyafet_sil(kiyafet_id: str):
     try:
         supabase = get_supabase()
         supabase.table("dolap_kayitlari").delete().eq("id", kiyafet_id).execute()
+        try:
+            supabase.storage.from_("kiyafetler").remove([f"manken/item_{kiyafet_id}.jpg"])
+        except Exception:
+            pass
         return {"mesaj": "Kıyafet dolaptan başarıyla silindi!"}
     except Exception as e:
         traceback.print_exc()
