@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from supabase import create_client, Client
 
 from google import genai
@@ -21,8 +21,11 @@ import requests
 
 load_dotenv()
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
-DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "u2netp.onnx")
+DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "models", "u2netp.onnx")
+BEIGE_MANNEQUIN_PATH = os.path.join(BASE_DIR, "mannequin_beige.png")
+BLACK_MANNEQUIN_PATH = os.path.join(BASE_DIR, "mannequin_black.png")
 
 SEHIR_KOORDINATLARI = {
     "gaziantep": (37.0662, 37.3833),
@@ -158,7 +161,7 @@ def get_onnx_session() -> ort.InferenceSession:
 
 
 def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> bytes:
-    """Düşük RAM (512 MB ücretsiz sunucu uyumlu) ile arka plan silip şeffaf PNG döndürür."""
+    """Düşük RAM ile arka planı silerken kıyafetin kol/yaka/etek kısımlarını koruyan maske üretir."""
     with Image.open(io.BytesIO(raw_bytes)) as src:
         img = ImageOps.exif_transpose(src).convert("RGB")
         img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -180,9 +183,12 @@ def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> byte
     else:
         pred = np.ones_like(pred)
 
-    # Kenar gürültüsünü temizle
-    alpha_u8 = (pred * 255).astype(np.uint8)
-    alpha_u8[alpha_u8 < 22] = 0
+    # Kıyafetin kenarlarının/kollarının silinmesini önlemek için hafif genişletme + opaklık güçlendirme
+    pred_img = Image.fromarray((pred * 255).astype(np.uint8), mode="L")
+    pred_img = pred_img.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(radius=0.8))
+    pred_boost = np.asarray(pred_img, dtype=np.float32) / 255.0
+    pred_boost = np.clip((pred_boost - 0.10) / 0.38, 0.0, 1.0)
+    alpha_u8 = (pred_boost * 255.0).astype(np.uint8)
 
     mask = Image.fromarray(alpha_u8, mode="L").resize(img.size, Image.Resampling.LANCZOS)
     rgba = img.convert("RGBA")
@@ -192,206 +198,20 @@ def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> byte
     rgba.save(out, format="PNG", optimize=True)
     result = out.getvalue()
 
-    del arr, pred, alpha_u8, mask, rgba, img, im_320
+    del arr, pred, pred_img, pred_boost, alpha_u8, mask, rgba, img, im_320
     gc.collect()
     return result
 
 
-@lru_cache(maxsize=4)
-def _render_boutique_mannequin_bytes(mode: str) -> bytes:
-    """Butik terzi mankenini bir kez çizip bellekte önbelleğe alır (düşük RAM & çok hızlı)."""
-    canvas_w, canvas_h = 720, 900
-    S = 2
-    W, H = canvas_w * S, canvas_h * S
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-
-    cx = W // 2
-    linen_main = (239, 228, 224, 255)
-    linen_shade = (224, 208, 204, 255)
-    linen_outline = (205, 185, 182, 255)
-    rose_gold = (176, 114, 124, 255)
-    rose_gold_dark = (146, 86, 98, 255)
-    rose_gold_hi = (212, 162, 168, 255)
-
-    def bezier(p0, p1, p2, p3, n=36):
-        pts = []
-        for i in range(n + 1):
-            t = i / n
-            mt = 1.0 - t
-            x = (mt**3) * p0[0] + 3 * (mt**2) * t * p1[0] + 3 * mt * (t**2) * p2[0] + (t**3) * p3[0]
-            y = (mt**3) * p0[1] + 3 * (mt**2) * t * p1[1] + 3 * mt * (t**2) * p2[1] + (t**3) * p3[1]
-            pts.append((x, y))
-        return pts
-
-    if mode in ("ust", "dis", "tek"):
-        pole_top = int(H * (0.58 if mode != "tek" else 0.70))
-        pole_bot = int(H * 0.91)
-        pole_w = int(10 * S)
-        draw.rectangle([cx - pole_w // 2, pole_top, cx + pole_w // 2, pole_bot], fill=rose_gold)
-        draw.rectangle([cx - pole_w // 2, pole_top, cx - pole_w // 6, pole_bot], fill=rose_gold_hi)
-
-        base_y = int(H * 0.945)
-        foot_spread = int(W * 0.21)
-        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(shadow)
-        sdraw.ellipse(
-            [cx - foot_spread - 10 * S, base_y - 10 * S, cx + foot_spread + 10 * S, base_y + 16 * S],
-            fill=(140, 95, 105, 42),
-        )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=8 * S))
-        layer = Image.alpha_composite(layer, shadow)
-        draw = ImageDraw.Draw(layer)
-
-        for side in (-1, 1):
-            leg_pts = bezier(
-                (cx, pole_bot - 22 * S),
-                (cx + side * foot_spread * 0.45, pole_bot + 5 * S),
-                (cx + side * foot_spread * 0.85, base_y - 12 * S),
-                (cx + side * foot_spread, base_y),
-                n=28,
-            )
-            for i in range(len(leg_pts) - 1):
-                draw.line([leg_pts[i], leg_pts[i + 1]], fill=rose_gold_dark, width=int(9 * S))
-            lx, ly = leg_pts[-1]
-            draw.ellipse([lx - 6 * S, ly - 5 * S, lx + 6 * S, ly + 5 * S], fill=rose_gold_dark)
-        draw.line([(cx, pole_bot - 12 * S), (cx, base_y + 2 * S)], fill=rose_gold, width=int(8 * S))
-        draw.ellipse([cx - 6 * S, base_y - 3 * S, cx + 6 * S, base_y + 7 * S], fill=rose_gold_dark)
-        draw.ellipse([cx - 14 * S, pole_bot - 30 * S, cx + 14 * S, pole_bot - 12 * S], fill=rose_gold)
-
-        neck_top_y = int(H * 0.14)
-        neck_bot_y = int(H * 0.205)
-        shoulder_y = int(H * 0.24)
-        waist_y = int(H * 0.46)
-        hip_y = int(H * (0.61 if mode != "tek" else 0.70))
-
-        neck_half = int(W * 0.05)
-        shoulder_half = int(W * 0.155)
-        bust_half = int(W * 0.14)
-        waist_half = int(W * 0.105)
-        hip_half = int(W * 0.155)
-
-        right_side = (
-            [(cx, neck_top_y), (cx + neck_half, neck_top_y)]
-            + bezier(
-                (cx + neck_half, neck_top_y),
-                (cx + neck_half + 4 * S, neck_bot_y),
-                (cx + shoulder_half * 0.7, shoulder_y - 8 * S),
-                (cx + shoulder_half, shoulder_y),
-            )
-            + bezier(
-                (cx + shoulder_half, shoulder_y),
-                (cx + shoulder_half + 6 * S, shoulder_y + 42 * S),
-                (cx + bust_half + 8 * S, int(H * 0.37)),
-                (cx + waist_half, waist_y),
-            )
-            + bezier(
-                (cx + waist_half, waist_y),
-                (cx + waist_half + 4 * S, waist_y + 38 * S),
-                (cx + hip_half + 4 * S, hip_y - 35 * S),
-                (cx + hip_half, hip_y),
-            )
-        )
-        left_side = [(W - x, y) for (x, y) in reversed(right_side)]
-        bottom_curve = bezier(
-            (cx + hip_half, hip_y),
-            (cx + hip_half * 0.5, hip_y + 22 * S),
-            (cx - hip_half * 0.5, hip_y + 22 * S),
-            (cx - hip_half, hip_y),
-            n=28,
-        )
-        draw.polygon(right_side + bottom_curve + left_side, fill=linen_main, outline=linen_outline)
-
-        draw.line([(cx, neck_bot_y), (cx, hip_y + 12 * S)], fill=linen_shade, width=int(2.5 * S))
-        for side in (-1, 1):
-            seam = bezier(
-                (cx + side * shoulder_half * 0.45, shoulder_y + 4 * S),
-                (cx + side * bust_half * 0.58, int(H * 0.35)),
-                (cx + side * waist_half * 0.52, waist_y),
-                (cx + side * hip_half * 0.55, hip_y + 6 * S),
-                n=26,
-            )
-            for i in range(len(seam) - 1):
-                draw.line([seam[i], seam[i + 1]], fill=linen_shade, width=int(2 * S))
-
-        cap_h = int(16 * S)
-        draw.rounded_rectangle(
-            [cx - neck_half - 4 * S, neck_top_y - cap_h, cx + neck_half + 4 * S, neck_top_y + 6 * S],
-            radius=int(8 * S),
-            fill=rose_gold,
-        )
-        finial_r = int(20 * S)
-        finial_cy = neck_top_y - cap_h - finial_r + 4 * S
-        draw.rectangle(
-            [cx - 6 * S, finial_cy + finial_r - 4 * S, cx + 6 * S, neck_top_y - cap_h + 2 * S],
-            fill=rose_gold_dark,
-        )
-        draw.ellipse([cx - finial_r, finial_cy - finial_r, cx + finial_r, finial_cy + finial_r], fill=rose_gold)
-        draw.ellipse(
-            [cx - finial_r + 6 * S, finial_cy - finial_r + 5 * S, cx - 2 * S, finial_cy - 3 * S],
-            fill=rose_gold_hi,
-        )
-    else:
-        waist_y = int(H * 0.145)
-        hip_y = int(H * 0.30)
-        ankle_y = int(H * 0.85)
-        base_y = int(H * 0.94)
-        waist_half = int(W * 0.115)
-        hip_half = int(W * 0.15)
-
-        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(shadow)
-        sdraw.ellipse(
-            [cx - int(W * 0.20), base_y - 10 * S, cx + int(W * 0.20), base_y + 16 * S],
-            fill=(140, 95, 105, 40),
-        )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=8 * S))
-        layer = Image.alpha_composite(layer, shadow)
-        draw = ImageDraw.Draw(layer)
-
-        draw.ellipse([cx - int(W * 0.15), base_y - 11 * S, cx + int(W * 0.15), base_y + 9 * S], fill=rose_gold)
-        draw.ellipse([cx - int(W * 0.13), base_y - 8 * S, cx + int(W * 0.13), base_y + 4 * S], fill=rose_gold_hi)
-        draw.rectangle([cx - 5 * S, hip_y, cx + 5 * S, base_y - 2 * S], fill=rose_gold)
-
-        right_form = (
-            [(cx, waist_y), (cx + waist_half, waist_y)]
-            + bezier(
-                (cx + waist_half, waist_y),
-                (cx + waist_half + 8 * S, waist_y + 38 * S),
-                (cx + hip_half + 4 * S, hip_y - 28 * S),
-                (cx + hip_half, hip_y),
-            )
-            + bezier(
-                (cx + hip_half, hip_y),
-                (cx + hip_half - 10 * S, int(H * 0.52)),
-                (cx + int(W * 0.095), int(H * 0.70)),
-                (cx + int(W * 0.08), ankle_y),
-            )
-            + [(cx + int(W * 0.03), ankle_y), (cx + int(W * 0.02), int(H * 0.42)), (cx, int(H * 0.40))]
-        )
-        left_form = [(W - x, y) for (x, y) in reversed(right_form)]
-        draw.polygon(right_form + left_form, fill=linen_main, outline=linen_outline)
-        draw.rounded_rectangle(
-            [cx - waist_half - 4 * S, waist_y - 14 * S, cx + waist_half + 4 * S, waist_y + 6 * S],
-            radius=int(8 * S),
-            fill=rose_gold,
-        )
-
-    out = io.BytesIO()
-    layer.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS).save(out, format="PNG")
-    return out.getvalue()
-
-
-def dress_on_mannequin(garment_png: bytes, kategori: str | None) -> bytes:
-    """Şeffaf kıyafeti kategorisine uygun butik terzi mankenine giydirir."""
-    # Opsiyonel: Ücretli Gemini Image kotası açılırsa ENABLE_AI_MANNEQUIN=true ile AI manken denenir
+def dress_on_mannequin(garment_png: bytes, kategori: str | None, renk: str | None = None) -> bytes:
+    """Şeffaf kıyafeti gerçek butik terzi mankenine (bej veya siyah) kıyafet kenarlarını kesmeden giydirir."""
     if os.getenv("ENABLE_AI_MANNEQUIN", "").lower() == "true":
         try:
             client = get_genai_client()
             resp = client.models.generate_content(
                 model="gemini-3.1-flash-lite-image",
                 contents=[
-                    "Dress this exact clothing item neatly onto a minimalist cream linen boutique tailor mannequin with a rose-gold stand on a pure solid white background. Preserve the exact color, fabric texture, and details of the garment.",
+                    "Dress this exact clothing item neatly onto a realistic beige linen tailor mannequin with a wooden tripod stand on a pure solid white background. Preserve the exact color, fabric texture, and details of the garment.",
                     types.Part.from_bytes(data=garment_png, mime_type="image/png"),
                 ],
                 config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
@@ -404,33 +224,51 @@ def dress_on_mannequin(garment_png: bytes, kategori: str | None) -> bytes:
 
     grup = kategori_grubu(kategori) or "ust"
     mode = "tek" if grup == "tek" else "alt" if grup == "alt" else "ust"
+    renk_l = (renk or "").lower()
+    acik_renk = any(x in renk_l for x in ("beyaz", "krem", "ekru", "bej"))
 
-    canvas = Image.open(io.BytesIO(_render_boutique_mannequin_bytes(mode))).convert("RGBA")
+    # Alt giyimde (ve çok açık beyaz/krem üstlerde kontrast için) siyah bacaklı manken, diğerlerinde bej keten manken
+    if mode == "alt" or (mode in ("ust", "tek") and acik_renk):
+        mannequin_path = BLACK_MANNEQUIN_PATH if os.path.exists(BLACK_MANNEQUIN_PATH) else BEIGE_MANNEQUIN_PATH
+    else:
+        mannequin_path = BEIGE_MANNEQUIN_PATH if os.path.exists(BEIGE_MANNEQUIN_PATH) else BLACK_MANNEQUIN_PATH
+
+    if not os.path.exists(mannequin_path):
+        return garment_png
+
+    canvas = Image.open(mannequin_path).convert("RGBA")
     W, H = canvas.size
 
     garment = Image.open(io.BytesIO(garment_png)).convert("RGBA")
     alpha = np.asarray(garment.split()[3])
-    ys, xs = np.where(alpha > 90)
+    # Düşük eşik + güvenlik payı ile kırp (kol veya etek uçları asla kesilmez)
+    ys, xs = np.where(alpha > 20)
     if len(xs) > 0 and len(ys) > 0:
-        garment = garment.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+        pad = 6
+        garment = garment.crop((
+            max(0, int(xs.min()) - pad),
+            max(0, int(ys.min()) - pad),
+            min(garment.width, int(xs.max()) + 1 + pad),
+            min(garment.height, int(ys.max()) + 1 + pad),
+        ))
 
     if mode == "ust":
-        max_w, max_h = int(W * 0.72), int(H * 0.53)
-        target_top = int(H * 0.185)
+        max_w, max_h = int(W * 0.68), int(H * 0.49)
+        target_top = int(H * 0.105)
     elif mode == "tek":
-        max_w, max_h = int(W * 0.72), int(H * 0.65)
-        target_top = int(H * 0.185)
+        max_w, max_h = int(W * 0.68), int(H * 0.68)
+        target_top = int(H * 0.105)
     else:
-        max_w, max_h = int(W * 0.62), int(H * 0.74)
-        target_top = int(H * 0.16)
+        max_w, max_h = int(W * 0.62), int(H * 0.60)
+        target_top = int(H * 0.30)
 
     garment.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
     gx = (W - garment.width) // 2
     gy = target_top
 
     g_alpha = garment.split()[3]
-    g_shadow = Image.new("RGBA", garment.size, (75, 42, 50, 70))
-    g_shadow.putalpha(g_alpha.point(lambda a: int(a * 0.32)))
+    g_shadow = Image.new("RGBA", garment.size, (45, 32, 35, 75))
+    g_shadow.putalpha(g_alpha.point(lambda a: int(a * 0.28)))
     shadow_canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     shadow_canvas.paste(g_shadow, (gx, gy + 7), g_shadow)
     shadow_canvas = shadow_canvas.filter(ImageFilter.GaussianBlur(radius=8))
@@ -470,6 +308,10 @@ def health_check():
         "status": "ok" if not missing else "missing_env",
         "service": "akilli-dolap-api",
         "missing_env": missing,
+        "mannequins": {
+            "beige": os.path.exists(BEIGE_MANNEQUIN_PATH),
+            "black": os.path.exists(BLACK_MANNEQUIN_PATH),
+        },
     }
 
 
@@ -481,7 +323,7 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
 
         gelen_resim = await file.read()
 
-        # 1. Arka planı hafif onnxruntime (u2netp) ile sil
+        # 1. Arka planı hafif onnxruntime (u2netp) ile kenar koruyarak sil
         temiz_resim = remove_background_lightweight(gelen_resim)
 
         # 2. Yapay zeka analizi (mankene giydirmeden önce saf kıyafet üzerinde)
@@ -512,8 +354,8 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
         renk = (kiyafet_ozellikleri.get("renk") or "").strip().lower()
         mevsim = (kiyafet_ozellikleri.get("mevsim") or "").strip().lower()
 
-        # 3. Kıyafeti kategorisine uygun butik manken üzerine giydir
-        mankenli_resim = dress_on_mannequin(temiz_resim, kategori)
+        # 3. Kıyafeti gerçek butik manken üzerine giydir
+        mankenli_resim = dress_on_mannequin(temiz_resim, kategori, renk)
 
         # 4. Supabase Storage'a yükle
         dosya_adi = f"{uuid.uuid4()}.png"
