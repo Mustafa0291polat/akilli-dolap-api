@@ -243,7 +243,7 @@ def _run_vton_step(person_path: str, garment_path: str, category: str, garment_d
     hf_token = (os.getenv("HF_TOKEN") or "").strip() or None
     son_hata: Exception | None = None
 
-    # 1. Birincil: levihsu/OOTDiffusion (/process_dc)
+    # 1. Birincil: levihsu/OOTDiffusion (/process_dc) — minimum n_steps=20
     try:
         client = GradioClient("levihsu/OOTDiffusion", token=hf_token)
         result = client.predict(
@@ -251,7 +251,7 @@ def _run_vton_step(person_path: str, garment_path: str, category: str, garment_d
             garm_img=handle_file(garment_path),
             category=category,
             n_samples=1,
-            n_steps=16,
+            n_steps=20,
             image_scale=2.0,
             seed=42,
             api_name="/process_dc",
@@ -382,11 +382,30 @@ async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = Tr
         Tüm değerleri küçük harfle yaz. Cevabını sadece şu anahtarlarla JSON formatında ver: {"kategori": "...", "renk": "...", "mevsim": "..."}
         """
 
-        yapay_zeka_cevabi = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[prompt, types.Part.from_bytes(data=temiz_resim, mime_type="image/png")],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
+        yapay_zeka_cevabi = None
+        son_ai_hatasi = None
+        for model_adi in (
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3.6-flash",
+        ):
+            try:
+                yapay_zeka_cevabi = client.models.generate_content(
+                    model=model_adi,
+                    contents=[prompt, types.Part.from_bytes(data=temiz_resim, mime_type="image/png")],
+                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                )
+                break
+            except Exception as ai_err:
+                son_ai_hatasi = ai_err
+                err_txt = str(ai_err)
+                if "503" in err_txt or "UNAVAILABLE" in err_txt or "429" in err_txt or "404" in err_txt:
+                    continue
+                raise
+
+        if yapay_zeka_cevabi is None:
+            raise son_ai_hatasi or RuntimeError("Gemini analizi yanıt vermedi.")
 
         kiyafet_ozellikleri = json.loads(yapay_zeka_cevabi.text)
         if isinstance(kiyafet_ozellikleri, list) and kiyafet_ozellikleri:
