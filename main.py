@@ -1,7 +1,9 @@
+import base64
 import gc
 import io
 import os
 import random
+import tempfile
 import uuid
 import json
 import traceback
@@ -9,11 +11,13 @@ import urllib.request
 from functools import lru_cache
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from dotenv import load_dotenv
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageFilter, ImageOps
 from supabase import create_client, Client
+from gradio_client import Client as GradioClient, handle_file
 
 from google import genai
 from google.genai import types
@@ -24,8 +28,7 @@ load_dotenv()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
 DEFAULT_MODEL_PATH = os.path.join(BASE_DIR, "models", "u2netp.onnx")
-BEIGE_MANNEQUIN_PATH = os.path.join(BASE_DIR, "mannequin_beige.png")
-BLACK_MANNEQUIN_PATH = os.path.join(BASE_DIR, "mannequin_black.png")
+FEMALE_MODEL_PATH = os.path.join(BASE_DIR, "model_female.jpg")
 
 SEHIR_KOORDINATLARI = {
     "gaziantep": (37.0662, 37.3833),
@@ -49,6 +52,12 @@ DIS_KATEGORILER = [
     "hırka", "hirka", "yelek", "blazer", "parka", "yağmurluk", "yagmurluk",
 ]
 TEK_PARCA_KATEGORILER = ["elbise", "tulum", "salopet"]
+
+
+class MankenGiydirIstek(BaseModel):
+    ust_url: str | None = None
+    alt_url: str | None = None
+    tek_parca_url: str | None = None
 
 
 def kategori_grubu(kategori: str | None) -> str | None:
@@ -183,7 +192,6 @@ def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> byte
     else:
         pred = np.ones_like(pred)
 
-    # Kıyafetin kenarlarının/kollarının silinmesini önlemek için hafif genişletme + opaklık güçlendirme
     pred_img = Image.fromarray((pred * 255).astype(np.uint8), mode="L")
     pred_img = pred_img.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(radius=0.8))
     pred_boost = np.asarray(pred_img, dtype=np.float32) / 255.0
@@ -203,86 +211,39 @@ def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> byte
     return result
 
 
-def dress_on_mannequin(garment_png: bytes, kategori: str | None, renk: str | None = None) -> bytes:
-    """Şeffaf kıyafeti gerçek butik terzi mankenine (bej veya siyah) kıyafet kenarlarını kesmeden giydirir."""
-    if os.getenv("ENABLE_AI_MANNEQUIN", "").lower() == "true":
-        try:
-            client = get_genai_client()
-            resp = client.models.generate_content(
-                model="gemini-3.1-flash-lite-image",
-                contents=[
-                    "Dress this exact clothing item neatly onto a realistic beige linen tailor mannequin with a wooden tripod stand on a pure solid white background. Preserve the exact color, fabric texture, and details of the garment.",
-                    types.Part.from_bytes(data=garment_png, mime_type="image/png"),
-                ],
-                config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
-            )
-            for part in resp.candidates[0].content.parts:
-                if part.inline_data and part.inline_data.data:
-                    return remove_background_lightweight(part.inline_data.data)
-        except Exception:
-            traceback.print_exc()
+def _prepare_garment_white_jpg(url: str, dest_path: str) -> str:
+    """Şeffaf PNG kıyafeti VTON yapay zekasının en net okuyacağı beyaz zeminli JPG'ye dönüştürür."""
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    im = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+    # Kıyafetin çevresini temizce hizalayıp beyaz tuval üzerine ortala
+    im.thumbnail((720, 960), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (768, 1024), (255, 255, 255))
+    ox = (768 - im.width) // 2
+    oy = (1024 - im.height) // 2
+    canvas.paste(im, (ox, oy), im.split()[3])
+    canvas.save(dest_path, format="JPEG", quality=92)
+    return dest_path
 
-    grup = kategori_grubu(kategori) or "ust"
-    mode = "tek" if grup == "tek" else "alt" if grup == "alt" else "ust"
-    renk_l = (renk or "").lower()
-    acik_renk = any(x in renk_l for x in ("beyaz", "krem", "ekru", "bej"))
 
-    # Alt giyimde (ve çok açık beyaz/krem üstlerde kontrast için) siyah bacaklı manken, diğerlerinde bej keten manken
-    if mode == "alt" or (mode in ("ust", "tek") and acik_renk):
-        mannequin_path = BLACK_MANNEQUIN_PATH if os.path.exists(BLACK_MANNEQUIN_PATH) else BEIGE_MANNEQUIN_PATH
-    else:
-        mannequin_path = BEIGE_MANNEQUIN_PATH if os.path.exists(BEIGE_MANNEQUIN_PATH) else BLACK_MANNEQUIN_PATH
-
-    if not os.path.exists(mannequin_path):
-        return garment_png
-
-    canvas = Image.open(mannequin_path).convert("RGBA")
-    W, H = canvas.size
-
-    garment = Image.open(io.BytesIO(garment_png)).convert("RGBA")
-    alpha = np.asarray(garment.split()[3])
-    # Düşük eşik + güvenlik payı ile kırp (kol veya etek uçları asla kesilmez)
-    ys, xs = np.where(alpha > 20)
-    if len(xs) > 0 and len(ys) > 0:
-        pad = 6
-        garment = garment.crop((
-            max(0, int(xs.min()) - pad),
-            max(0, int(ys.min()) - pad),
-            min(garment.width, int(xs.max()) + 1 + pad),
-            min(garment.height, int(ys.max()) + 1 + pad),
-        ))
-
-    if mode == "ust":
-        max_w, max_h = int(W * 0.68), int(H * 0.49)
-        target_top = int(H * 0.105)
-    elif mode == "tek":
-        max_w, max_h = int(W * 0.68), int(H * 0.68)
-        target_top = int(H * 0.105)
-    else:
-        max_w, max_h = int(W * 0.62), int(H * 0.60)
-        target_top = int(H * 0.30)
-
-    garment.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-    gx = (W - garment.width) // 2
-    gy = target_top
-
-    g_alpha = garment.split()[3]
-    g_shadow = Image.new("RGBA", garment.size, (45, 32, 35, 75))
-    g_shadow.putalpha(g_alpha.point(lambda a: int(a * 0.28)))
-    shadow_canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    shadow_canvas.paste(g_shadow, (gx, gy + 7), g_shadow)
-    shadow_canvas = shadow_canvas.filter(ImageFilter.GaussianBlur(radius=8))
-
-    canvas = Image.alpha_composite(canvas, shadow_canvas)
-    canvas.paste(garment, (gx, gy), garment)
-
-    out = io.BytesIO()
-    canvas.save(out, format="PNG", optimize=True)
-    result = out.getvalue()
-
-    del canvas, garment, alpha, g_alpha, g_shadow, shadow_canvas
-    gc.collect()
-    return result
+def _ootd_tryon_step(client: GradioClient, person_path: str, garment_path: str, category: str) -> str:
+    result = client.predict(
+        vton_img=handle_file(person_path),
+        garm_img=handle_file(garment_path),
+        category=category,
+        n_samples=1,
+        n_steps=20,
+        image_scale=2.0,
+        seed=42,
+        api_name="/process_dc",
+    )
+    if isinstance(result, list) and result:
+        first = result[0]
+        if isinstance(first, dict) and first.get("image"):
+            return first["image"]
+        if isinstance(first, str):
+            return first
+    raise RuntimeError("Yapay zeka manken servisi boş görsel döndürdü.")
 
 
 app = FastAPI(title="Akıllı Dolap API")
@@ -308,10 +269,7 @@ def health_check():
         "status": "ok" if not missing else "missing_env",
         "service": "akilli-dolap-api",
         "missing_env": missing,
-        "mannequins": {
-            "beige": os.path.exists(BEIGE_MANNEQUIN_PATH),
-            "black": os.path.exists(BLACK_MANNEQUIN_PATH),
-        },
+        "female_model_ready": os.path.exists(FEMALE_MODEL_PATH),
     }
 
 
@@ -323,10 +281,10 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
 
         gelen_resim = await file.read()
 
-        # 1. Arka planı hafif onnxruntime (u2netp) ile kenar koruyarak sil
+        # 1. Arka planı kenar koruyarak temizle
         temiz_resim = remove_background_lightweight(gelen_resim)
 
-        # 2. Yapay zeka analizi (mankene giydirmeden önce saf kıyafet üzerinde)
+        # 2. Yapay zeka analizi
         prompt = """
         Bu şeffaf arka planlı bir kıyafet fotoğrafı. Lütfen bu kıyafeti incele ve şu özellikleri bul:
         1. kategori (tek kelime, en uygun olanı seç:
@@ -354,19 +312,16 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
         renk = (kiyafet_ozellikleri.get("renk") or "").strip().lower()
         mevsim = (kiyafet_ozellikleri.get("mevsim") or "").strip().lower()
 
-        # 3. Kıyafeti gerçek butik manken üzerine giydir
-        mankenli_resim = dress_on_mannequin(temiz_resim, kategori, renk)
-
-        # 4. Supabase Storage'a yükle
+        # 3. Temiz şeffaf kıyafeti Supabase Storage'a yükle
         dosya_adi = f"{uuid.uuid4()}.png"
         supabase.storage.from_("kiyafetler").upload(
-            file=mankenli_resim,
+            file=temiz_resim,
             path=dosya_adi,
             file_options={"content-type": "image/png"},
         )
         resim_linki = supabase.storage.from_("kiyafetler").get_public_url(dosya_adi)
 
-        # 5. Veritabanına (table) kaydet
+        # 4. Veritabanına kaydet
         yeni_kayit = {
             "resim_url": resim_linki,
             "kategori": kategori,
@@ -377,12 +332,69 @@ async def kiyafet_yukle(file: UploadFile = File(...)):
         supabase.table("dolap_kayitlari").insert(yeni_kayit).execute()
 
         return {
-            "mesaj": "Kıyafet manken üzerine giydirilip dolaba eklendi ve AI ile analiz edildi!",
+            "mesaj": "Kıyafet başarıyla dolaba eklendi ve AI ile analiz edildi!",
             "eklenen_kayit": yeni_kayit,
         }
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/manken-giydir")
+def manken_giydir(istek: MankenGiydirIstek):
+    """Seçilen kombini Hugging Face OOTDiffusion ZeroGPU ile gerçek tam boy kadın mankene giydirir."""
+    if not os.path.exists(FEMALE_MODEL_PATH):
+        raise HTTPException(status_code=500, detail="Sunucuda model_female.jpg dosyası bulunamadı.")
+
+    if not istek.tek_parca_url and not istek.ust_url and not istek.alt_url:
+        raise HTTPException(status_code=400, detail="Giydirmek için en az bir kıyafet linki gerekli.")
+
+    hf_token = os.getenv("HF_TOKEN") or None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            gradio_client = GradioClient("levihsu/OOTDiffusion", token=hf_token)
+            current_person = FEMALE_MODEL_PATH
+
+            if istek.tek_parca_url:
+                dress_jpg = _prepare_garment_white_jpg(
+                    istek.tek_parca_url, os.path.join(tmpdir, "dress.jpg")
+                )
+                current_person = _ootd_tryon_step(gradio_client, current_person, dress_jpg, "Dress")
+            else:
+                if istek.ust_url:
+                    ust_jpg = _prepare_garment_white_jpg(
+                        istek.ust_url, os.path.join(tmpdir, "upper.jpg")
+                    )
+                    current_person = _ootd_tryon_step(
+                        gradio_client, current_person, ust_jpg, "Upper-body"
+                    )
+
+                if istek.alt_url:
+                    alt_jpg = _prepare_garment_white_jpg(
+                        istek.alt_url, os.path.join(tmpdir, "lower.jpg")
+                    )
+                    current_person = _ootd_tryon_step(
+                        gradio_client, current_person, alt_jpg, "Lower-body"
+                    )
+
+            with Image.open(current_person) as out_img:
+                rgb_img = out_img.convert("RGB")
+                buf = io.BytesIO()
+                rgb_img.save(buf, format="JPEG", quality=88, optimize=True)
+                encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            gc.collect()
+            return {"gorsel_base64": f"data:image/jpeg;base64,{encoded}"}
+        except Exception as e:
+            traceback.print_exc()
+            hata_metni = str(e)
+            if "ZeroGPU" in hata_metni or "quota" in hata_metni.lower() or "429" in hata_metni:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Ücretsiz yapay zeka manken kotası şu an yoğun. Biraz sonra tekrar dene veya Render'a ücretsiz HF_TOKEN ekle.",
+                )
+            raise HTTPException(status_code=500, detail=f"Manken giydirme hatası: {hata_metni}")
 
 
 @app.get("/gunluk-kombin")

@@ -8,3 +8,4 @@ numpy
 pillow
 google-genai
 requests
+gradio_client
