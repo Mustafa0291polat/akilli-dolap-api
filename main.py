@@ -185,6 +185,35 @@ def get_onnx_session() -> ort.InferenceSession:
     return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
 
 
+def prepare_original_image_bytes(raw_bytes: bytes, max_side: int = 1024, quality: int = 90) -> bytes:
+    """Orijinal fotoğrafı arka planını silmeden EXIF düzeltip optimize JPEG'e çevirir."""
+    with Image.open(io.BytesIO(raw_bytes)) as src:
+        img = ImageOps.exif_transpose(src)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            img = bg
+        else:
+            img = img.convert("RGB")
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=quality, optimize=True)
+        result = out.getvalue()
+    gc.collect()
+    return result
+
+
+def _parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "evet", "yes")
+    return False
+
+
 def remove_background_lightweight(raw_bytes: bytes, max_side: int = 800) -> bytes:
     """Düşük RAM ile arka planı silerken kıyafetin kol/yaka/etek kısımlarını koruyan maske üretir."""
     with Image.open(io.BytesIO(raw_bytes)) as src:
@@ -322,7 +351,7 @@ def _save_item_mannequin_to_storage(supabase: Client, kiyafet_id: str | int, jpe
 def _list_saved_mannequin_map(supabase: Client) -> dict[str, str]:
     """Supabase Storage kiyafetler/manken/ altındaki tüm kayıtlı manken görsellerini tek çağrıda eşler."""
     try:
-        files = supabase.storage.from_("kiyafetler").list("manken") or []
+        files = supabase.storage.from_("kiyafetler").list("manken", {"limit": 1000}) or []
     except Exception:
         return {}
 
@@ -371,21 +400,22 @@ async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = Tr
 
         gelen_resim = await file.read()
 
-        # 1. Arka planı kenar koruyarak temizle
-        temiz_resim = remove_background_lightweight(gelen_resim)
+        # 1. Orijinal görseli arka planı bozmadan optimize JPEG olarak hazırla
+        orijinal_jpeg = prepare_original_image_bytes(gelen_resim, max_side=1024, quality=90)
 
-        # 2. Yapay zeka analizi
+        # 2. Yapay zeka analizi (önce orijinal görselde kıyafet zaten manken/insan üzerinde mi kontrol et!)
         prompt = """
-        Bu şeffaf arka planlı bir kıyafet fotoğrafı. Lütfen bu kıyafeti incele ve şu özellikleri bul:
-        1. kategori (tek kelime, en uygun olanı seç:
-           - üst giyim: kazak, tişört, gömlek, sweatshirt, bluz, triko, crop, tunik, atlet, body
-           - alt giyim: pantolon, etek, şort, jean, tayt, eşofman
-           - dış giyim: mont, ceket, kaban, trençkot, palto, hırka, yelek, blazer, parka
-           - tek parça: elbise, tulum)
-        2. renk (örnek: kırmızı, siyah, mavi, beyaz, bej, krem, haki, pembe, bordo, kahverengi, gri, lacivert, desenli)
-        3. mevsim (sadece şunlardan biri: yazlık, kışlık, baharlık)
+        Bu bir kıyafet fotoğrafı. Görseli dikkatlice incele ve şu 4 bilgiyi JSON olarak ver:
+        1. manken_uzerinde (boolean: true veya false):
+           - SADECE görselde kıyafeti giyen gerçek bir insanın veya mankenin başı, yüzü, boynu, kolları, elleri, bacakları ya da vücudu açıkça görünüyorsa -> true
+           - Görselde sadece kıyafetin kendisi varsa (insan/manken vücudu görünmüyorsa, düz zemin/askı/ürün fotoğrafıysa) -> false
+        2. kategori: ASLA "üst giyim", "alt giyim", "dış giyim" veya "tek parça" yazma! Sadece şu spesifik tek kelimelerden görselde öne çıkan ana kıyafete en uygun OLAN TEK BİR KELİMEYİ seç:
+           kazak, tişört, gömlek, sweatshirt, bluz, triko, crop, tunik, atlet, body, pantolon, etek, şort, jean, tayt, eşofman, mont, ceket, kaban, trençkot, palto, hırka, yelek, blazer, parka, elbise, tulum
+        3. renk (ana kıyafetin rengi — örnek: kırmızı, siyah, mavi, beyaz, bej, krem, haki, pembe, bordo, kahverengi, gri, lacivert, desenli)
+        4. mevsim (sadece şunlardan biri: yazlık, kışlık, baharlık)
 
-        Tüm değerleri küçük harfle yaz. Cevabını sadece şu anahtarlarla JSON formatında ver: {"kategori": "...", "renk": "...", "mevsim": "..."}
+        Tüm metin değerlerini küçük harfle yaz. Cevabını sadece şu şemada JSON olarak ver:
+        {"manken_uzerinde": <true veya false>, "kategori": "<tek kelime>", "renk": "<renk>", "mevsim": "<yazlık|kışlık|baharlık>"}
         """
 
         yapay_zeka_cevabi = None
@@ -399,7 +429,7 @@ async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = Tr
             try:
                 yapay_zeka_cevabi = client.models.generate_content(
                     model=model_adi,
-                    contents=[prompt, types.Part.from_bytes(data=temiz_resim, mime_type="image/png")],
+                    contents=[prompt, types.Part.from_bytes(data=orijinal_jpeg, mime_type="image/jpeg")],
                     config=types.GenerateContentConfig(response_mime_type="application/json"),
                 )
                 break
@@ -417,11 +447,47 @@ async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = Tr
         if isinstance(kiyafet_ozellikleri, list) and kiyafet_ozellikleri:
             kiyafet_ozellikleri = kiyafet_ozellikleri[0]
 
+        manken_uzerinde = _parse_bool(kiyafet_ozellikleri.get("manken_uzerinde"))
         kategori = (kiyafet_ozellikleri.get("kategori") or "").strip().lower()
         renk = (kiyafet_ozellikleri.get("renk") or "").strip().lower()
         mevsim = (kiyafet_ozellikleri.get("mevsim") or "").strip().lower()
 
-        # 3. Saf temiz şeffaf kıyafeti Supabase Storage'a yükle (Ne Giysem? kombin giydirmede bunu kullanacağız)
+        if manken_uzerinde:
+            # 3A. Zaten manken/insan üzerinde giyili -> arka plan silme, VTON çalıştırma, olduğu gibi ekle!
+            dosya_adi = f"{uuid.uuid4()}.jpg"
+            supabase.storage.from_("kiyafetler").upload(
+                file=orijinal_jpeg,
+                path=dosya_adi,
+                file_options={"content-type": "image/jpeg"},
+            )
+            resim_linki = supabase.storage.from_("kiyafetler").get_public_url(dosya_adi)
+
+            yeni_kayit = {
+                "resim_url": resim_linki,
+                "kategori": kategori,
+                "renk": renk,
+                "mevsim": mevsim,
+            }
+            insert_res = supabase.table("dolap_kayitlari").insert(yeni_kayit).execute()
+            kaydedilen = insert_res.data[0] if insert_res.data else yeni_kayit
+            kayit_id = kaydedilen.get("id")
+
+            # Dolabım'da Manken Görünümü'nde de doğrudan hazır görünmesi için manken/item_<id>.jpg olarak kaydet
+            manken_url = None
+            if kayit_id is not None:
+                manken_url = _save_item_mannequin_to_storage(supabase, kayit_id, orijinal_jpeg)
+
+            gc.collect()
+            return {
+                "mesaj": "Görsel zaten manken üzerinde olduğu için arka plan silinmeden olduğu gibi dolaba eklendi!",
+                "eklenen_kayit": {**kaydedilen, "manken_url": manken_url},
+                "manken_durumu": "zaten_mankenli",
+                "manken_uzerinde": True,
+            }
+
+        # 3B. Tekli kıyafet fotoğrafı -> arka planı kenar koruyarak temizle
+        temiz_resim = remove_background_lightweight(gelen_resim)
+
         dosya_adi = f"{uuid.uuid4()}.png"
         supabase.storage.from_("kiyafetler").upload(
             file=temiz_resim,
@@ -468,6 +534,7 @@ async def kiyafet_yukle(file: UploadFile = File(...), otomatik_manken: bool = Tr
             "mesaj": "Kıyafet başarıyla dolaba eklendi!",
             "eklenen_kayit": {**kaydedilen, "manken_url": manken_url},
             "manken_durumu": manken_durumu,
+            "manken_uzerinde": False,
         }
     except Exception as e:
         traceback.print_exc()
@@ -530,7 +597,7 @@ def _sanitize_combo_key(key: str | None) -> str | None:
 def _get_cached_combo_url(supabase: Client, key: str) -> str | None:
     try:
         filename = f"kombin_{key}.jpg"
-        files = supabase.storage.from_("kiyafetler").list("manken") or []
+        files = supabase.storage.from_("kiyafetler").list("manken", {"limit": 1000}) or []
         if any((f.get("name") or "") == filename for f in files):
             return supabase.storage.from_("kiyafetler").get_public_url(f"manken/{filename}")
     except Exception:
