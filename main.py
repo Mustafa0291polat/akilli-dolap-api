@@ -57,8 +57,14 @@ TEK_PARCA_KATEGORILER = ["elbise", "tulum", "salopet"]
 
 class MankenGiydirIstek(BaseModel):
     ust_url: str | None = None
+    ust_manken_url: str | None = None
     alt_url: str | None = None
+    alt_manken_url: str | None = None
+    dis_url: str | None = None
+    dis_manken_url: str | None = None
     tek_parca_url: str | None = None
+    tek_parca_manken_url: str | None = None
+    kombin_anahtar: str | None = None
 
 
 def kategori_grubu(kategori: str | None) -> str | None:
@@ -506,48 +512,184 @@ def kiyafet_manken_giydir(kiyafet_id: str):
             raise HTTPException(status_code=500, detail=f"Manken giydirme hatası: {hata_metni}")
 
 
+def _download_to_file(url: str, dest_path: str) -> str:
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    with Image.open(io.BytesIO(resp.content)) as im:
+        im.convert("RGB").save(dest_path, format="JPEG", quality=92)
+    return dest_path
+
+
+def _sanitize_combo_key(key: str | None) -> str | None:
+    if not key:
+        return None
+    cleaned = "".join(ch for ch in key if ch.isalnum() or ch in ("_", "-"))[:64]
+    return cleaned or None
+
+
+def _get_cached_combo_url(supabase: Client, key: str) -> str | None:
+    try:
+        filename = f"kombin_{key}.jpg"
+        files = supabase.storage.from_("kiyafetler").list("manken") or []
+        if any((f.get("name") or "") == filename for f in files):
+            return supabase.storage.from_("kiyafetler").get_public_url(f"manken/{filename}")
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_combo(supabase: Client, key: str, jpeg_bytes: bytes) -> str | None:
+    try:
+        storage_path = f"manken/kombin_{key}.jpg"
+        supabase.storage.from_("kiyafetler").upload(
+            file=jpeg_bytes,
+            path=storage_path,
+            file_options={"content-type": "image/jpeg", "upsert": "true"},
+        )
+        return supabase.storage.from_("kiyafetler").get_public_url(storage_path)
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 @app.post("/manken-giydir")
 def manken_giydir(istek: MankenGiydirIstek):
-    """Ne Giysem? ekranındaki kombini gerçek tam boy kadın mankene giydirir."""
+    """Ne Giysem? kombinini Dolabım'daki kayıtlı manken görsellerini yeniden kullanarak (kota dostu) ve önbellekleyerek giydirir."""
     if not os.path.exists(FEMALE_MODEL_PATH):
         raise HTTPException(status_code=500, detail="Sunucuda model_female.jpg dosyası bulunamadı.")
 
-    if not istek.tek_parca_url and not istek.ust_url and not istek.alt_url:
+    if not istek.tek_parca_url and not istek.ust_url and not istek.alt_url and not istek.dis_url:
         raise HTTPException(status_code=400, detail="Giydirmek için en az bir kıyafet linki gerekli.")
+
+    supabase = get_supabase()
+    combo_key = _sanitize_combo_key(istek.kombin_anahtar)
+
+    # 1. Tek parça (elbise) zaten Dolabım'da mankenli kayıtlıysa: 0 GPU, anında dön!
+    if istek.tek_parca_url and istek.tek_parca_manken_url and not istek.dis_url:
+        return {"gorsel_url": istek.tek_parca_manken_url, "onbellekten": True}
+
+    # 2. Bu kombin daha önce oluşturulduysa Supabase önbelleğinden 0 GPU ile anında dön!
+    if combo_key:
+        cached_url = _get_cached_combo_url(supabase, combo_key)
+        if cached_url:
+            return {"gorsel_url": cached_url, "onbellekten": True}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             current_person = FEMALE_MODEL_PATH
 
             if istek.tek_parca_url:
-                dress_jpg = _prepare_garment_white_jpg(
-                    istek.tek_parca_url, os.path.join(tmpdir, "dress.jpg")
-                )
-                current_person = _run_vton_step(current_person, dress_jpg, "Dress", "dress")
-            else:
-                if istek.ust_url:
+                if istek.tek_parca_manken_url:
+                    current_person = _download_to_file(
+                        istek.tek_parca_manken_url, os.path.join(tmpdir, "person_dress.jpg")
+                    )
+                else:
+                    dress_jpg = _prepare_garment_white_jpg(
+                        istek.tek_parca_url, os.path.join(tmpdir, "dress.jpg")
+                    )
+                    current_person = _run_vton_step(current_person, dress_jpg, "Dress", "dress")
+
+                if istek.dis_url:
+                    dis_jpg = _prepare_garment_white_jpg(
+                        istek.dis_url, os.path.join(tmpdir, "outer.jpg")
+                    )
+                    current_person = _run_vton_step(
+                        current_person, dis_jpg, "Upper-body", "outerwear jacket or coat worn over dress"
+                    )
+
+            elif istek.ust_url and istek.alt_url and istek.dis_url:
+                # 3 Katman: Üst + Alt + Dış (Dolabım'da üst mankeni varsa 1 adım tasarruf!)
+                if istek.ust_manken_url:
+                    current_person = _download_to_file(
+                        istek.ust_manken_url, os.path.join(tmpdir, "person_ust.jpg")
+                    )
+                else:
                     ust_jpg = _prepare_garment_white_jpg(
                         istek.ust_url, os.path.join(tmpdir, "upper.jpg")
                     )
                     current_person = _run_vton_step(current_person, ust_jpg, "Upper-body", "top")
 
-                if istek.alt_url:
+                alt_jpg = _prepare_garment_white_jpg(
+                    istek.alt_url, os.path.join(tmpdir, "lower.jpg")
+                )
+                current_person = _run_vton_step(current_person, alt_jpg, "Lower-body", "bottom")
+
+                dis_jpg = _prepare_garment_white_jpg(
+                    istek.dis_url, os.path.join(tmpdir, "outer.jpg")
+                )
+                current_person = _run_vton_step(
+                    current_person,
+                    dis_jpg,
+                    "Upper-body",
+                    "open coat or jacket layered over inner sweater",
+                )
+
+            else:
+                # 2 Parça (Üst + Alt veya Dış + Alt):
+                # Dolabım'da kayıtlı mankenli görsel varsa onu temel al → 2 GPU adımı yerine sadece 1 adım!
+                top_garment_url = istek.dis_url or istek.ust_url
+                top_mannequin_url = istek.dis_manken_url if istek.dis_url else istek.ust_manken_url
+                top_desc = "jacket or coat" if istek.dis_url else "top"
+
+                if top_garment_url and istek.alt_url:
+                    if istek.alt_manken_url:
+                        # Öncelik alt_manken_url: kalan tek adım Upper-body olur (3 yedek Space destekli!)
+                        current_person = _download_to_file(
+                            istek.alt_manken_url, os.path.join(tmpdir, "person_alt.jpg")
+                        )
+                        top_jpg = _prepare_garment_white_jpg(
+                            top_garment_url, os.path.join(tmpdir, "top.jpg")
+                        )
+                        current_person = _run_vton_step(current_person, top_jpg, "Upper-body", top_desc)
+                    elif top_mannequin_url:
+                        # Üst/dış zaten mankenli: sadece 1 adım Lower-body!
+                        current_person = _download_to_file(
+                            top_mannequin_url, os.path.join(tmpdir, "person_top.jpg")
+                        )
+                        alt_jpg = _prepare_garment_white_jpg(
+                            istek.alt_url, os.path.join(tmpdir, "lower.jpg")
+                        )
+                        current_person = _run_vton_step(current_person, alt_jpg, "Lower-body", "bottom")
+                    else:
+                        top_jpg = _prepare_garment_white_jpg(
+                            top_garment_url, os.path.join(tmpdir, "top.jpg")
+                        )
+                        current_person = _run_vton_step(current_person, top_jpg, "Upper-body", top_desc)
+                        alt_jpg = _prepare_garment_white_jpg(
+                            istek.alt_url, os.path.join(tmpdir, "lower.jpg")
+                        )
+                        current_person = _run_vton_step(current_person, alt_jpg, "Lower-body", "bottom")
+                elif top_garment_url:
+                    if top_mannequin_url:
+                        return {"gorsel_url": top_mannequin_url, "onbellekten": True}
+                    top_jpg = _prepare_garment_white_jpg(
+                        top_garment_url, os.path.join(tmpdir, "top.jpg")
+                    )
+                    current_person = _run_vton_step(current_person, top_jpg, "Upper-body", top_desc)
+                elif istek.alt_url:
+                    if istek.alt_manken_url:
+                        return {"gorsel_url": istek.alt_manken_url, "onbellekten": True}
                     alt_jpg = _prepare_garment_white_jpg(
                         istek.alt_url, os.path.join(tmpdir, "lower.jpg")
                     )
                     current_person = _run_vton_step(current_person, alt_jpg, "Lower-body", "bottom")
 
             jpeg_bytes = _image_file_to_jpeg_bytes(current_person)
+            saved_url = _save_cached_combo(supabase, combo_key, jpeg_bytes) if combo_key else None
             encoded = base64.b64encode(jpeg_bytes).decode("ascii")
             gc.collect()
-            return {"gorsel_base64": f"data:image/jpeg;base64,{encoded}"}
+            return {
+                "gorsel_base64": f"data:image/jpeg;base64,{encoded}",
+                "gorsel_url": saved_url,
+                "onbellekten": False,
+            }
         except Exception as e:
             traceback.print_exc()
             hata_metni = str(e)
             if "ZeroGPU" in hata_metni or "quota" in hata_metni.lower() or "429" in hata_metni:
                 raise HTTPException(
                     status_code=429,
-                    detail="Ücretsiz yapay zeka manken kotası şu an dolu. Render'da HF_TOKEN ekli olduğundan emin ol veya biraz sonra tekrar dene.",
+                    detail="Ücretsiz yapay zeka manken kotası şu an dolu. Biraz sonra tekrar dene.",
                 )
             raise HTTPException(status_code=500, detail=f"Manken giydirme hatası: {hata_metni}")
 
